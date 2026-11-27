@@ -4,3 +4,10 @@ __pycache__/
 *.pyc
 .DS_Store
 pods*.txt
+
+.pytest_cache/
+.ipynb_checkpoints/
+
+# course write-ups stay local, not in the repo
+report/
+proposal.pdf

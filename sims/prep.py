@@ -7,7 +7,7 @@ Build equilibrated systems with a3fe's protocol, then write one SOMD run folder 
 
 Two config shapes:
   - legacy (toluene): top-level `lambda: {stage: grid}` -> one free leg, folders at
-    {base}/{stage}/lambda_X/rep_R (what notebooks/replay.ipynb reads).
+    {base}/{stage}/lambda_X/rep_R (what notebooks/toluene_pilot.ipynb reads).
   - `legs: {bound: {stage: grid}, free: {...}}` -> folders at
     {base}/{leg}/{stage}/lambda_X/rep_R.
 
@@ -308,7 +308,7 @@ for leg_name, grids in legs.items():
     manifest["legs"][leg_name] = leg_man
 
 # Legacy single-free-leg manifests keep their old top-level keys, which
-# notebooks/replay.ipynb reads (lambda, a3fe_lambda, somd, leg).
+# notebooks/toluene_pilot.ipynb reads (lambda, a3fe_lambda, somd, leg).
 if legacy:
     fl = manifest["legs"]["free"]
     manifest.update({"leg": "free", "lambda": fl["lambda"],
