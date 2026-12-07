@@ -18,10 +18,12 @@ rows         (n, 2) array of (ns spent, dG_bind estimate)
 | gp          | Gaussian process over dH/dlambda; greedy reduction of integral variance  |
 | thompson    | Thompson sampling over window noise levels                                |
 | ucb         | UCB1-style optimism over window noise; optional drift (bias) term         |
+| otf         | per-simulation stopping once equilibrated + converged (Koby et al. 2025)  |
+| runs_bandit | Thompson / UCB that also choose extend-a-run vs open-a-new-run            |
 """
 from dataclasses import dataclass, field
 
-from . import a3fe_rule, gp, neyman, samti, thompson, ucb, uniform
+from . import a3fe_rule, gp, neyman, otf, runs_bandit, samti, thompson, ucb, uniform
 
 FAMILIES = {
     "uniform": uniform.run,
@@ -32,6 +34,9 @@ FAMILIES = {
     "Thompson": thompson.run,
     "UCB": ucb.run,
     "UCB+drift": ucb.run_drift,
+    "OTF": otf.run,
+    "Runs-Thompson": runs_bandit.run_thompson,
+    "Runs-UCB": runs_bandit.run_ucb,
 }
 
 
@@ -52,7 +57,7 @@ class Spec:
         kw = dict(self.params)
         if self.family == "GP" and self.grid == "dense":
             kw["start_every"] = 4
-        if self.family == "Thompson":
+        if self.family in ("Thompson", "Runs-Thompson"):
             kw["seed"] = seed
         return FAMILIES[self.family](system, windows, reps, checkpoints, **kw)[0]
 
@@ -68,4 +73,11 @@ def registry():
         specs.append(Spec("Thompson", grid, seeds=3))
         specs += [Spec("UCB", grid, (("c", c),)) for c in (0.1, 0.3, 1.0, 3.0, 10.0)]
         specs += [Spec("UCB+drift", grid, (("c", c),)) for c in (0.3, 1.0, 3.0)]
+    # Koby et al.'s protocols, on the a3fe grid: B (1.5 / 0.5 ns) is their recommendation for absolute
+    # binding free energies (ours); C and D are their shorter ones for easy relative calculations
+    # run-aware bandits (number of runs per window is a decision), and even splits with fewer runs
+    specs.append(Spec("Runs-Thompson", "a3fe", seeds=3))
+    specs += [Spec("Runs-UCB", "a3fe", (("c", c),)) for c in (0.1, 1.0, 10.0)]
+    specs += [Spec("uniform", "a3fe", (("runs", r),)) for r in (1, 2)]
+    specs += [Spec("OTF", "a3fe", (("t_init", ti), ("t_add", ta))) for ti, ta in ((1.5, 0.5), (1.0, 0.25), (0.5, 0.25))]
     return specs

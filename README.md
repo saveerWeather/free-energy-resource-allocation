@@ -1,144 +1,133 @@
-# Where should the simulation time go?
-### Adaptive allocation of compute in alchemical binding free energy calculations
+# How Long, and How Many? A Bandit for Allocating Simulation Time in Binding Affinity Calculations
 
-*AA228/CS238 (Decision Making under Uncertainty), Stanford · Saveer Jain*
+Saveer Jain, 2026.
 
-Computing how tightly a drug binds its protein target is usually done with **alchemical free energy
-calculations**: the drug's interactions are switched off gradually along a parameter λ, and the path is split
-into a few dozen independent simulations ("λ windows"). Windows differ enormously in how noisy they are, so with
-a fixed compute budget the key decision is **which window to simulate next**. This is a sequential decision
-problem under uncertainty, since every extra nanosecond also tells you how noisy that window is.
+Alchemical free energy calculations estimate how tightly a drug binds its protein. The drug's interactions are switched off in small steps (λ windows), and each window is a separate molecular dynamics simulation. On a fixed compute budget, two decisions matter:
+- **how long** to run each simulation, to reduce noise;
+- **how many** independent copies (replicates) to run, to sample more protein shapes.
 
-This project records every window of two protein–ligand systems once, at full length (**720 simulations, 3.6 μs
-total**), and replays those recordings to eight allocation policies:
-- uniform allocation,
-- Neyman allocation,
-- a SAMTI-style rule,
-- the automated tool a3fe's own adaptive rule,
-- a Gaussian-process policy,
-- Thompson sampling,
-- UCB,
-- a drift-aware UCB.
+Every new replicate also starts out of equilibrium, so its early data is biased.
 
-Every policy sees identical data, and each is scored against a replicate it never saw.
+The repository compares three ways to spend that budget:
+- **a3fe** (Clark et al., 2024): gives more time to λ windows whose replicates disagree.
+- **Koby et al. (2025):** run-by-run equilibration detection and a stopping rule.
+- **A run-aware multi-armed bandit (UCB), this project:** at every λ window it either extends a replicate or starts a new one. It picks whichever lowers a predicted error the most. That error combines replicate disagreement, noise within each replicate, and an estimate of the equilibration bias still left in the data.
 
-<p align="center"><img src="figures/thermodynamic_cycle.png" width="680"></p>
+**This repository contains the code, configs and analysis results. It does not contain the simulation recordings** (about 2 GB per protein). The sections below show how to regenerate them.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `sims/` | Simulation pipeline: system preparation (`prep.py`), running every window (`run.py`), and unattended GPU-pod scripts |
+| `configs/` | One YAML per system: λ grids, replicates, ns per recording, equilibration time |
+| `fera/` | Analysis package: loading recordings, estimators (MBAR/TI), the replay environment, and every allocation policy (`fera/policies/`) |
+| `scripts/` | Run all policies (`run_policies.py`), compute the scoring answer (`reference_equilibrated.py`), and make the results tables (`results_tables.py`) and the bandit's allocation grids (`bandit_allocation.py`) |
+| `results/` | Saved policy outcomes and scoring answers (small, derived files), so the tables can be inspected without the recordings |
+| `tests/` | Tests for the estimators and replay; they skip automatically when `data/` is absent |
+
+## Method in brief
+
+- **Recordings.** Four replicates of every λ window, recorded once at full length:
+  - MDM2–Pip2 and T4 lysozyme–benzene: 5 ns per replicate, bound and free legs, 90 windows;
+  - toluene: free leg only, 2 ns per replicate.
+
+  The setup follows a3fe 0.5.0's protocol: its system preparation, SOMD (OpenMM) settings with 4 fs steps and hydrogen mass repartitioning at 25 °C, and its shipped MDM2 and T4L inputs. Two changes: 1 ns ensemble equilibration per replicate (a3fe's default is 5 ns), and a denser λ grid (a3fe's grid plus midpoints).
+- **Replay.** Instead of re-simulating, a policy reads the recordings in time order and pays only for the samples it reads. Every policy sees identical data.
+- **Estimator.** The same for every policy and for the answer: MBAR for the restrain and vanish stages, TI for the discharge stage (too little overlap between its windows for MBAR), on a3fe's λ grid.
+- **Scoring.** Error is |estimate − answer| in kcal/mol, at matched budgets. The answer uses all recorded data after removing each recording's automatically detected unequilibrated start (pymbar).
+  - a3fe and Koby take no budget: each of their points is a complete run at one setting (a3fe's C, Koby's cutoff).
+  - The bandit is therefore evaluated at exactly those budgets.
+- **Tuning.** The only bandit setting, the UCB constant c = 1, was chosen on toluene. T4 lysozyme and MDM2 were then run once, unchanged.
+
+### Run-aware bandit (`fera/policies/runs_bandit.py`)
+
+```
+Input: budget B; UCB constant c = 1
+1. Read 0.2 ns of one replicate at every λ window; at every 4th window ("scouts") read 1.5 ns so equilibration drift is visible.
+2. While budget remains:
+3.   For every window k, estimate from the data read so far:
+       disagreement between replicates σ²_b,k; noise within each replicate σ²_w,k (pymbar);
+       equilibration bias A_k (first-half minus second-half average of each run, pooled over the scout windows).
+4.   UCB: multiply σ²_b,k by 1 + c·sqrt(ln N / N_k), so windows tried less look more valuable.
+5.   Predicted error = Σ_k w_k² (σ²_b,k / n_k + σ²_w,k / T_k) + (Σ_k s_k w_k n_k A_k / T_k)²
+       (w_k: window weight in the integral; n_k: replicates; T_k: ns read; s_k = ±1 by leg)
+6.   For every window, compare two moves: extend a replicate by 0.1 ns, or start a new one (up to 4).
+7.   Make the move that lowers the predicted error most.
+8. Compute ΔG from everything read (no data discarded).
+```
+
+The a3fe and Koby re-implementations are in `fera/policies/a3fe_rule.py` and `fera/policies/otf.py`. Where the authors' own code can run on recorded data, `fera/policies/_upstream.py` calls it directly: a3fe's equilibration check, and Koby et al.'s `check_convergence`. It finds that code through environment variables (see below). Otherwise it falls back to the re-implementation.
 
 ## Results
 
-<p align="center"><img src="figures/summary_heldout.png" width="900"></p>
+Errors in kcal/mol, at the budgets where a3fe's own runs ended. The bandit was stopped at the same budgets. Regenerate with `python scripts/results_tables.py`.
 
-*Held-out mean squared error of every policy, with settings tuned on MDM2 and frozen for T4L, averaged over
-budgets of 100–700 ns. Large dots are the mean over 4 folds (filled: a3fe's λ grid, hollow: the denser grid);
-small dots are individual folds; the dotted line is the noise floor of the held-out reference. Lower is better.*
+| MDM2: budget (ns) | a3fe | bandit |
+|---|---|---|
+| 81 | 3.79 | **2.37** |
+| 122 | 0.47 | **0.13** |
+| 213 | 2.65 | **0.24** |
+| 381 | 1.05 | **0.80** |
 
-1. **No adaptive policy beat a3fe's built-in rule.** On the charged MDM2–Pip2 system, a3fe's rule and a
-   drift-aware UCB tie for best, and the order depends on which reference grid is used. On the held-out T4
-   lysozyme system, every policy is statistically indistinguishable from every other.
-2. **On the hard system, the error is bias, not noise.** Estimates from the first 1–2 ns of each simulation are
-   too negative by up to ~5 kcal/mol, because each partly switched-off window is still relaxing after its λ is set. A longer equilibration would not remove this; it is inherent to each window. Variance-based policies cannot see
-   this. A policy that spreads its budget thinly over many windows reads only that early, biased part of each
-   one. For every policy family except the GP, reading **fewer windows more deeply** beat reading more windows
-   on MDM2.
-3. **The estimator matters before the allocation does.**
-   - On MDM2's vanish stage, thermodynamic integration is off by ~8 kcal/mol per leg.
-   - MBAR is unreliable on its charge-removal stage, where neighbouring windows overlap by only 0.001.
-   - A per-stage hybrid (TI for discharge, MBAR elsewhere) is required.
-4. **Discarding burn-in helps the policies that read shallowly but doesn't change the ranking.** Re-running
-   every policy with the first 0.25–1 ns of each window dropped from the estimate roughly halves the error of
-   thin-spreading policies. It shrinks, but doesn't remove, the advantage of a3fe's grid, and still nothing
-   beats a3fe's rule.
-5. **The size of the null result.** With 4 replicates, improvements smaller than about a quarter of a3fe's
-   mean squared error could not have been detected even for the most precisely measured policy. For most
-   policies only differences as large as the error itself were detectable. Paired confidence intervals are
-   in the notebook.
+| T4 lysozyme: budget (ns) | a3fe | bandit |
+|---|---|---|
+| 65 | **0.85** | 0.96 |
+| 108 | **0.11** | 0.66 |
+| 172 | 0.24 | **0.22** |
+| 295 | 0.49 | **0.10** |
 
-<p align="center"><img src="figures/burn_in.png" width="820"></p>
+- **Koby et al.'s method** can't produce an answer below about 312 ns (1.5 ns × every window and replicate). At its first possible run, its error was 2.62 on MDM2 and 0.16 on T4L.
+- **The bandit chose a different strategy on each system** (`scripts/bandit_allocation.py`).
+  - On MDM2, which equilibrates slowly, it kept **one replicate per λ** and ran it longer.
+  - On T4 lysozyme and toluene it opened about **3.5 replicates per λ**.
+  - No fixed strategy does well on both: one replicate per λ is near the best on MDM2 and the worst method on T4L.
 
-*Top: ΔG_bind using only the first t ns of every simulation, which is what a policy reading t ns per window
-sees. Bottom: ΔG_bind from equal 0.5 ns slices. The earliest slice is the most negative, and MDM2 also wanders
-on nanosecond timescales.*
-
-### Is this trustworthy?
-The [walkthrough notebook](notebooks/walkthrough.ipynb) audits every step.
-- **Data:** all 720 recordings are complete, and the stored energies agree with the recorded gradients
-  (r ≥ 0.94).
-- **Sample spacing:** the MBAR stride exceeds the correlation time.
-- **Replay:** reading everything reproduces the reference exactly.
-- **No lookahead:** every policy makes identical decisions when all unread data is replaced with garbage
-  (also enforced in `tests/`).
-- **Reproducibility:** saved runs are reproduced exactly.
-- **Scoring:** results use **held-out scoring**, not in-sample scoring. An in-sample reference contains the
-  very samples a policy reads, so its error goes to zero by construction. Several numbers from an earlier
-  in-sample version of this analysis did not survive and are listed as retracted in the notebook.
-- **Limitation:** the absolute T4L answer (−10.7 kcal/mol) is ~5.5 kcal/mol from experiment, most likely
-  because of protocol and force-field choices. The allocation question compares policies
-  against this protocol's own converged answer, so it is unaffected. The absolute values are not affinity
-  predictions.
-
-## How it works
-
-| | |
-|---|---|
-| **Systems** | MDM2–Pip2 (charged ligand; development) and T4 lysozyme L99A–benzene (held-out test), both a3fe example systems |
-| **Recording** | a3fe 0.5.0 setup; SOMD/OpenMM on rented RTX 4090s; 90 λ windows × 4 replicates × 5 ns per system, a sample every 4 ps |
-| **Grids** | a3fe's default λ windows, plus the midpoint of every vanish-stage pair (20 → 39 windows) to test whether more windows help |
-| **Replay** | running a window for t more ns = reading the next t ns of its recording; cost = ns read |
-| **Estimator** | TI for discharge, MBAR (pymbar 4) for restrain and vanish; legs combined exactly as in a3fe |
-| **Scoring** | each policy runs on 3 replicates and is scored against the 4th; E[(X − Y)²] = MSE + Var(Y), so rankings are unbiased |
-| **Protocol** | tuning parameters chosen on MDM2 only, then frozen for T4L |
-
-<p align="center"><img src="figures/allocation_mdm2.png" width="820"></p>
-
-*Where each policy spends 300 ns on MDM2. The policies behave very differently; what matters is whether that
-helps.*
-
-## Repository layout
-
-```
-fera/                    the analysis library ("free-energy resource allocation")
-  data.py                read recorded simulations into arrays
-  estimators.py          TI, MBAR, the hybrid estimator, thermodynamic-cycle bookkeeping
-  replay.py              the environment policies act in
-  policies/              one module per policy:
-                         uniform, neyman, samti, a3fe_rule, gp, thompson, ucb (+ _arms, shared bandit code)
-  evaluation.py          held-out scoring, tuning, paired tests
-  diagnostics.py         data and estimator checks (overlap, correlation, drift, lookahead poisoning)
-  figures.py             every figure, one consistent style
-scripts/
-  run_policies.py        run every policy configuration on every replicate subset -> results/
-  make_figures.py        regenerate figures/
-notebooks/
-  walkthrough.ipynb      the full story: physics, data, estimators, every policy, evaluation, audit
-  toluene_pilot.ipynb    the earlier toluene-in-water pilot that the pipeline was built on
-tests/                   unit tests + replay correctness and no-lookahead tests on the real data
-results/                 policy runs (small; enough to rebuild every evaluation figure)
-figures/                 the README figures (generated by scripts/make_figures.py)
-sims/, configs/          the recording pipeline: system preparation and SOMD runs on rented GPUs
-```
+**Limitations.**
+- Three small systems and one set of recordings, so each result is a single realisation with no error bars.
+- The answer itself is uncertain by about 0.1–0.3 kcal/mol.
+- Each protein cost about two GPU-days to record.
 
 ## Reproducing
 
-```bash
-pip install -r requirements-analysis.txt     # numpy, scipy, pymbar 4, matplotlib, jupyter, pytest
-
-python scripts/make_figures.py --results     # evaluation figures from results/ (no simulation data needed)
-pytest tests                                 # unit tests; replay tests run if data/ is present
-```
-
-The recorded simulations (~600 MB per system) are not in git. With them in `data/<system>/`:
+### 1. Run the simulations (GPU)
 
 ```bash
-python scripts/run_policies.py               # ~2 min per system on 14 cores -> results/
-python scripts/make_figures.py
-jupyter nbconvert --execute --to notebook --inplace notebooks/walkthrough.ipynb
+conda env create -f environment.yml          # BioSimSpace/Sire (SOMD, OpenMM), GROMACS, AmberTools, a3fe deps
+conda activate fera
+git clone https://github.com/michellab/a3fe.git && git -C a3fe checkout 0.5.0 && pip install --no-deps -e a3fe
+# (sims/pod_setup.sh does all of this on a fresh GPU pod)
+
+python sims/prep.py configs/mdm2_5ns.yaml    # equilibrate replicates, find restraints, write one SOMD folder per (leg, stage, λ, replicate)
+python sims/run.py  configs/mdm2_5ns.yaml --jobs 1 --rep 1    # run every folder (resumable); one replicate per GPU works well
 ```
 
-Recording them from scratch uses the conda environment in `environment.yml` (a3fe, BioSimSpace, SOMD):
-`sims/prep.py configs/<system>.yaml` builds and equilibrates the system, and `sims/run.py` runs every window.
-`sims/pods.sh` drives a fleet of rented GPUs.
+- **Systems and configs:**
+  - `configs/t4l.yaml`: T4 lysozyme–benzene;
+  - `configs/toluene.yaml`: toluene in water, built from SMILES.
+- **Unattended pods:** `sims/overnight.sh` runs prep and then run.py on a GPU pod and stops the pod when finished. `sims/pods.sh` pushes code to rented pods and pulls the recordings back with rsync.
+- **Where the recordings land:** each run writes its ∂U/∂λ and reduced-energy recording into `data/<system>/`. The `fera` loader (`fera/data.py`) reads that layout together with the `manifest.json` that prep writes.
+
+### 2. Analyse (CPU, any laptop)
+
+```bash
+pip install -r requirements-analysis.txt
+python scripts/run_policies.py                 # replay every policy on every system -> results/<system>/policy_runs.pkl
+python scripts/reference_equilibrated.py       # the scoring answer -> results/<system>/reference_equilibrated.json
+python scripts/results_tables.py               # the tables above
+python scripts/bandit_allocation.py            # where the bandit spent its budget
+pytest -q tests
+```
+
+**Optional: the original authors' code.** Clone it into `external/`, or point the environment variables `A3FE_SRC` and `KOBY_SRC` at it:
+- a3fe: <https://github.com/michellab/a3fe> (package dir `a3fe/`);
+- Koby et al.: <https://github.com/MGKurnikovaGroup/otf_general_public>.
+
+If neither is present, `fera` uses its own line-by-line re-implementations.
 
 ## References
-- F. Clark, G. R. Robb, D. J. Cole, J. Michel. Automated adaptive absolute binding free energy calculations. *J. Chem. Theory Comput.* 20, 7806 (2024). [a3fe]
-- M. R. Shirts, J. D. Chodera. Statistically optimal analysis of samples from multiple equilibrium states. *J. Chem. Phys.* 129, 124105 (2008). [MBAR]
-- A. Morton, W. A. Baase, B. W. Matthews. Energetic origins of specificity of ligand binding in an interior nonpolar cavity of T4 lysozyme. *Biochemistry* 34, 8564 (1995).
+
+- Mey, A. S. J. S., et al. (2020). Best practices for alchemical free energy calculations. *Living Journal of Computational Molecular Science, 2*(1), 18378. https://doi.org/10.33011/livecoms.2.1.18378
+- Clark, F., Robb, G. R., Cole, D. J., & Michel, J. (2024). Automated adaptive absolute binding free energy calculations. *Journal of Chemical Theory and Computation, 20*(18), 7806–7828. https://doi.org/10.1021/acs.jctc.4c00806
+- Koby, S. B., Gutkin, E., Patel, S., & Kurnikova, M. G. (2025). Automated on-the-fly optimization of resource allocation for efficient free energy simulations. *Journal of Chemical Information and Modeling, 65*(10), 4932–4951. https://doi.org/10.1021/acs.jcim.4c02107
+- pymbar: https://github.com/choderalab/pymbar

@@ -32,7 +32,9 @@ def tape_path(root, leg, stage, lam, rep):
 def load(path):
     path = Path(path)
     man = json.loads((path / "manifest.json").read_text())
-    keys = [(leg, st) for leg in ("bound", "free") for st in STAGE_ORDER if st in man["legs"][leg]["lambda"]]
+    keys = [(leg, st) for leg in ("bound", "free") if leg in man["legs"]
+            for st in STAGE_ORDER if st in man["legs"][leg]["lambda"]]
+    thin = man.get("thin", 1)       # keep every thin-th sample (toluene was saved every 0.8 ps)
     R = man["replicates"]
     cache = path / "tapes.npz"
     if cache.exists():
@@ -46,16 +48,18 @@ def load(path):
             K = len(grid)
             rows = [[np.loadtxt(tape_path(path, leg, st, lam, r), comments="#") for r in range(R)] for lam in grid]
             T = min(len(d) for row in rows for d in row)
-            grad[(leg, st)] = np.array([[d[:T, 2] for d in row] for row in rows])
-            ukl[(leg, st)] = np.array([[d[:T, 5:5 + K] for d in row] for row in rows]).astype(np.float32)
+            grad[(leg, st)] = np.array([[d[:T:thin, 2] for d in row] for row in rows])
+            ukl[(leg, st)] = np.array([[d[:T:thin, 5:5 + K] for d in row] for row in rows]).astype(np.float32)
         np.savez(cache, **{f"g_{k[0]}_{k[1]}": v for k, v in grad.items()},
                  **{f"u_{k[0]}_{k[1]}": v for k, v in ukl.items()})
-    somd = man["legs"]["bound"]["somd"]
+    first = man["legs"]["bound" if "bound" in man["legs"] else "free"]
+    somd = first["somd"]
     return {
         "name": man["name"], "path": path, "manifest": man, "keys": keys, "R": R,
         "lams": {k: np.array(man["legs"][k[0]]["lambda"][k[1]]) for k in keys},
         "a3fe_lams": {k: np.array(man["legs"][k[0]]["a3fe_lambda"][k[1]]) for k in keys},
         "grad": grad, "ukl": ukl,
-        "dt_ns": somd["energy_frequency"] * somd["timestep_fs"] * 1e-6,
-        "corr": man["legs"]["bound"]["restraint"]["correction_analytical_kcal"],
+        "dt_ns": somd["energy_frequency"] * thin * somd["timestep_fs"] * 1e-6,
+        # free-leg-only systems (toluene: a solvation free energy) have no restraint correction
+        "corr": man["legs"]["bound"]["restraint"]["correction_analytical_kcal"] if "bound" in man["legs"] else 0.0,
     }

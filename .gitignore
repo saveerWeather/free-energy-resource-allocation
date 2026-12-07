@@ -1,13 +1,19 @@
-data/
+# simulation recordings are not distributed (several GB); see "Running the simulations"
+data
 runs/
+external/
 __pycache__/
 *.pyc
 .DS_Store
-pods*.txt
-
 .pytest_cache/
 .ipynb_checkpoints/
+pods*.txt
 
-# course write-ups stay local, not in the repo
+# local-only: course write-ups, the staged copy of this repo, and figures/notebook
+# that predate the Dec 2 results (regenerate before publishing them)
 report/
 proposal.pdf
+release/
+figures/
+notebooks/
+scripts/make_figures.py

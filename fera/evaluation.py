@@ -89,9 +89,25 @@ def held_out_sq_errors(res, label, grid="dense"):
     return np.array(out)
 
 
-def held_out_score(res, label, grid="dense", window=WINDOW):
-    """Per-fold mean squared error over the budget window -> (folds,) array."""
-    se = held_out_sq_errors(res, label, grid)[:, in_window(res["checkpoints"], window)]
+def covered(res, label, grid="dense"):
+    """Checkpoints at which the policy has an estimate in every fold."""
+    return ~np.isnan(held_out_sq_errors(res, label, grid)).any(axis=0)
+
+
+def common_mask(res, labels, grid="dense", window=WINDOW):
+    """Budget-window checkpoints that every one of `labels` reaches. Policies that cannot spend
+    little (a3fe's rule, OTF) start their curves later; comparing them on different budgets would
+    flatter whichever skips the expensive low-budget region, so comparisons use this mask."""
+    m = in_window(res["checkpoints"], window)
+    for lab in labels:
+        m &= covered(res, lab, grid)
+    return m
+
+
+def held_out_score(res, label, grid="dense", window=WINDOW, mask=None):
+    """Per-fold mean squared error over the budget window (and `mask`, if given) -> (folds,)."""
+    m = in_window(res["checkpoints"], window) if mask is None else mask & in_window(res["checkpoints"], window)
+    se = held_out_sq_errors(res, label, grid)[:, m]
     return np.nanmean(se, axis=1)
 
 
@@ -116,13 +132,17 @@ def table(res, labels=None, grid="dense", window=WINDOW):
 def tune(res_dev, grid_ref=("dense", "a3fe")):
     """For each (family, grid) pick the parameter setting with the lowest held-out MSE on the
     development system, averaged over both reference grids. Returns {(family, grid): label}."""
-    best = {}
+    groups = {}
     for lab, spec in res_dev["specs"].items():
-        score = np.mean([np.mean(held_out_score(res_dev, lab, g)) for g in grid_ref])
-        key = (spec["family"], spec["grid"])
-        if key not in best or score < best[key][0]:
-            best[key] = (score, lab)
-    return {k: v[1] for k, v in best.items()}
+        groups.setdefault((spec["family"], spec["grid"]), []).append(lab)
+    best = {}
+    for key, labs in groups.items():
+        # candidates of one family are compared on the budgets they all reach
+        masks = {g: common_mask(res_dev, labs, g) for g in grid_ref}
+        score = {lab: np.mean([np.mean(held_out_score(res_dev, lab, g, mask=masks[g])) for g in grid_ref])
+                 for lab in labs}
+        best[key] = min(labs, key=score.get)
+    return best
 
 
 def paired(res, label, baseline, grid="dense", window=WINDOW):

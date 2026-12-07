@@ -62,6 +62,8 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--burn", type=float, default=0.0,
                     help="burn-in (ns) the estimator discards from each tape; results go to policy_runs_burn<b>.pkl")
+    ap.add_argument("--only", nargs="+", metavar="FAMILY",
+                    help="run only these policy families and merge them into the existing result file")
     args = ap.parse_args()
     for name in args.systems:
         t0 = time.time()
@@ -71,10 +73,10 @@ def main():
               f"a3fe grid {ref['a3fe']['dg']:.3f} ± {ref['a3fe']['sem']:.3f}", flush=True)
         reps = list(range(s.R))
         subsets = [tuple(reps)] + [tuple(r for r in reps if r != d) for d in reps]
-        specs = registry()
+        specs = [sp for sp in registry() if not args.only or sp.family in args.only]
         jobs = [(name, spec, sub, 1000 * seed + 10 * i, args.burn) for spec in specs for i, sub in enumerate(subsets)
                 for seed in range(spec.seeds)]
-        jobs.sort(key=lambda j: j[1].family not in ("GP", "a3fe rule"))     # slow ones first
+        jobs.sort(key=lambda j: j[1].family not in ("GP", "a3fe rule", "OTF"))     # slow ones first
         runs, seconds = {}, {}
         with ProcessPoolExecutor(max_workers=args.jobs) as ex:
             futs = [ex.submit(job, *j) for j in jobs]
@@ -88,6 +90,14 @@ def main():
                "specs": {sp.label: asdict(sp) for sp in specs}, "runs": runs, "cpu_seconds": seconds}
         path = ROOT / "results" / name / ("policy_runs.pkl" if args.burn == 0 else f"policy_runs_burn{args.burn:g}.pkl")
         path.parent.mkdir(parents=True, exist_ok=True)
+        if args.only:
+            with open(path, "rb") as f:
+                old = pickle.load(f)
+            assert np.allclose(old["checkpoints"], CHECKPOINTS) and old["subsets"] == subsets
+            old["specs"].update(out["specs"])
+            old["runs"].update(out["runs"])
+            old["cpu_seconds"].update(out["cpu_seconds"])
+            out = old
         with open(path, "wb") as f:
             pickle.dump(out, f)
         print(f"  wrote {path.relative_to(ROOT)}  [{time.time() - t0:.0f}s]", flush=True)

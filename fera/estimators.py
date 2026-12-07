@@ -136,6 +136,36 @@ class System:
         per = [self.estimate(windows, self.full_reads([r]), [r]) for r in reps]
         return dg, np.std(per, ddof=1) / np.sqrt(len(per)), np.array(per)
 
+    def equilibration_starts(self, nskip=5):
+        """Per tape, the first equilibrated sample: pymbar's automated equilibration detection
+        (Chodera 2016) on that tape's full dU/dlambda series. {key: (K, R) int array}."""
+        from pymbar import timeseries
+        return {k: np.array([[timeseries.detect_equilibration(self.grad[k][w, r], nskip=nskip)[0]
+                              for r in range(self.R)] for w in range(self.grad[k].shape[0])])
+                for k in self.keys}
+
+    def reference_equilibrated(self, windows=None, starts=None):
+        """Like reference(), but each tape's detected unequilibrated start is discarded first
+        (capped at half the tape). This is the answer policies are scored against."""
+        windows = self.dense if windows is None else windows
+        starts = self.equilibration_starts() if starts is None else starts
+
+        def est(reps):
+            per_key = {}
+            for k in self.keys:
+                read_n = np.full((len(self.lams[k]), len(reps)), self.T[k], dtype=int)
+                start = np.minimum(starts[k][:, reps], read_n // 2)
+                if k[1] in self.ti_stages:
+                    per_key[k] = self.ti_key(k, windows[k], read_n, reps, start)
+                else:
+                    per_key[k] = self.mbar_key(k, windows[k], read_n, reps, start=start)
+            return self.combine(per_key)
+
+        reps = list(range(self.R))
+        dg = est(reps)
+        per = [est([r]) for r in reps]
+        return dg, np.std(per, ddof=1) / np.sqrt(len(per)), np.array(per)
+
     def sliced(self, start_ns=0.0, stop_ns=None):
         """A copy of the system whose tapes keep only samples in [start_ns, stop_ns): used to test
         what discarding the start of every tape (burn-in) does to the answer."""

@@ -4,7 +4,7 @@ import pytest
 
 from fera import Replay
 from fera import diagnostics as dx
-from fera.policies import Spec, a3fe_rule
+from fera.policies import Spec, a3fe_rule, otf
 
 BUDGET = [60.0]
 
@@ -65,6 +65,23 @@ def test_no_lookahead(system, spec):
 
 def test_no_lookahead_a3fe_rule(system):
     reps = list(range(system.R))
-    _, est, env = a3fe_rule.run_one(system, 1e-3, reps)
-    _, est2, env2 = a3fe_rule.run_one(poisoned_copy(system, env), 1e-3, reps)
-    assert all((env.read_n[k] == env2.read_n[k]).all() for k in system.keys) and np.isclose(est, est2)
+    _, est, env, start = a3fe_rule.run_one(system, 1e-3, reps)        # includes a3fe's own equilibration check
+    _, est2, env2, start2 = a3fe_rule.run_one(poisoned_copy(system, env), 1e-3, reps)
+    assert all((env.read_n[k] == env2.read_n[k]).all() and (start[k] == start2[k]).all() for k in system.keys)
+    assert np.isclose(est, est2)
+
+
+def test_no_lookahead_otf(system):
+    reps = list(range(system.R))
+    _, est, env, start = otf.run_one(system, reps, system.a3fe, cutoff=0.1, t_init=0.5)
+    _, est2, env2, start2 = otf.run_one(poisoned_copy(system, env), reps, system.a3fe, cutoff=0.1, t_init=0.5)
+    assert all((env.read_n[k] == env2.read_n[k]).all() and (start[k] == start2[k]).all() for k in system.keys)
+    assert np.isclose(est, est2)
+
+
+def test_js_convergence_check():
+    rng = np.random.default_rng(0)
+    same = rng.normal(size=2000)
+    assert otf.js_converged(same, 0.1)[0]                                   # stationary: converged
+    drift = np.concatenate([rng.normal(size=1000), rng.normal(3, 1, size=1000)])
+    assert not otf.js_converged(drift, 0.1)[0]                              # halves differ: not converged
